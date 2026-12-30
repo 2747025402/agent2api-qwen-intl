@@ -1,0 +1,555 @@
+//! 千问国际版对话：会员兼容通道
+//! `POST https://api.qwen.ai/compatible-mode/v1/chat/completions`（原生 OpenAI 兼容 SSE）。
+//!
+//! 该通道是 Qwen 桌面端 / qwen-code CLI 实际使用的会员接口：
+//! - 原生支持 OpenAI `messages` / `tools` / `tool_calls` / `reasoning_content`；
+//! - 流式与非流式均可用（插件统一走上游 SSE，再按 OpenAI chunk 回给宿主）；
+//! - 支持 `enable_thinking` 与 `reasoning_effort`（low/medium/high/xhigh）；
+//! - 与网页端 `chat.qwen.ai/api/v2/chat/completions` 不同，不受 aliyun WAF 拦截。
+
+use agent2api_wasm_sdk::{self as sdk, http, json, sse::SseDecoder, Error, Result, Value};
+
+use super::{account, client, errors, models};
+
+const CHAT_TIMEOUT_MS: u64 = 600_000;
+const MAX_UPSTREAM_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_MESSAGES: usize = 2000;
+const MAX_TOOLS: usize = 256;
+
+/// 规范化 messages：保留 OpenAI 原生字段（tool_calls / tool_call_id / name / content 数组）。
+fn build_messages(messages: &Value) -> Result<Vec<Value>> {
+    let rows = messages
+        .as_array()
+        .filter(|rows| !rows.is_empty())
+        .ok_or_else(|| Error::http(400, "千问国际版请求缺少 messages"))?;
+    if rows.len() > MAX_MESSAGES {
+        return Err(Error::http(
+            413,
+            format!("千问国际版单次消息历史过长（{} 条，最多 {MAX_MESSAGES} 条）", rows.len()),
+        ));
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if !row.is_object() {
+            return Err(Error::http(400, "千问国际版 messages 项必须是对象"));
+        }
+        let raw_role = row["role"].as_str().unwrap_or("");
+        let role = match raw_role {
+            "system" | "user" | "assistant" | "tool" => raw_role,
+            "developer" => "system",
+            "function" => "tool",
+            _ => return Err(Error::http(400, format!("千问国际版不支持的消息角色：{raw_role}"))),
+        };
+        let has_tool_calls = row["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty());
+        let mut item = json!({ "role": role });
+        if row["content"].is_null() && has_tool_calls {
+            item["content"] = Value::Null;
+        } else {
+            item["content"] = content_value(&row["content"])?;
+        }
+        if let Some(tool_call_id) = row.get("tool_call_id").filter(|v| v.is_string()) {
+            item["tool_call_id"] = tool_call_id.clone();
+        }
+        if let Some(name) = row.get("name").filter(|v| v.is_string()) {
+            item["name"] = name.clone();
+        }
+        if has_tool_calls {
+            item["tool_calls"] = row["tool_calls"].clone();
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
+/// content 允许字符串、null 或 OpenAI 多模态块数组（text / image_url）。
+fn content_value(content: &Value) -> Result<Value> {
+    match content {
+        Value::Null => Ok(json!("")),
+        Value::String(s) => Ok(json!(s)),
+        Value::Array(parts) => {
+            let mut out: Vec<Value> = Vec::with_capacity(parts.len());
+            let mut has_image = false;
+            for part in parts {
+                let kind = part["type"].as_str().unwrap_or("");
+                match kind {
+                    "text" | "input_text" => {
+                        out.push(json!({ "type": "text", "text": part["text"].as_str().unwrap_or("") }));
+                    }
+                    "image_url" => {
+                        let url = part["image_url"]["url"]
+                            .as_str()
+                            .or_else(|| part["image_url"].as_str())
+                            .unwrap_or("");
+                        if url.trim().is_empty() {
+                            return Err(Error::http(400, "千问国际版图片块缺少 image_url.url")
+                                .with_code("qwenintl_image_invalid"));
+                        }
+                        out.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+                        has_image = true;
+                    }
+                    "input_image" => {
+                        let url = part["image_url"]["url"]
+                            .as_str()
+                            .or_else(|| part["image_url"].as_str())
+                            .unwrap_or("");
+                        if url.trim().is_empty() {
+                            return Err(Error::http(400, "千问国际版图片块缺少 image_url")
+                                .with_code("qwenintl_image_invalid"));
+                        }
+                        out.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+                        has_image = true;
+                    }
+                    _ => {}
+                }
+            }
+            if has_image {
+                Ok(json!(out))
+            } else {
+                let mut text = String::new();
+                for item in &out {
+                    text.push_str(item["text"].as_str().unwrap_or(""));
+                }
+                Ok(json!(text))
+            }
+        }
+        _ => Err(Error::http(400, "千问国际版消息 content 必须是字符串或文本块数组")),
+    }
+}
+
+fn build_upstream_body(requested_model: &str, messages: Vec<Value>, body: &Value) -> Result<Value> {
+    let model = models::resolve_model(requested_model);
+    let mut out = json!({
+        "model": model,
+        "messages": messages,
+        "stream": true,
+        "stream_options": { "include_usage": true }
+    });
+    if let Some(tools) = body.get("tools").filter(|v| !v.is_null()) {
+        let rows = tools.as_array().ok_or_else(|| Error::http(400, "千问国际版 tools 必须是数组"))?;
+        if rows.len() > MAX_TOOLS {
+            return Err(Error::http(400, format!("千问国际版 tools 最多 {MAX_TOOLS} 个")));
+        }
+        if !rows.is_empty() {
+            out["tools"] = tools.clone();
+        }
+    }
+    if let Some(choice) = body.get("tool_choice").filter(|v| !v.is_null()) {
+        out["tool_choice"] = choice.clone();
+    }
+    if let Some(parallel) = body.get("parallel_tool_calls").filter(|v| v.is_boolean()) {
+        out["parallel_tool_calls"] = parallel.clone();
+    }
+    for key in [
+        "max_tokens",
+        "max_completion_tokens",
+        "temperature",
+        "top_p",
+        "stop",
+        "reasoning_effort",
+        "enable_thinking",
+    ] {
+        if let Some(value) = body.get(key).filter(|v| !v.is_null()) {
+            out[key] = value.clone();
+        }
+    }
+    Ok(out)
+}
+
+struct StreamOut {
+    id: String,
+    created: i64,
+    model: String,
+    started: bool,
+    role_sent: bool,
+    meaningful: bool,
+    usage: Option<Value>,
+}
+
+impl StreamOut {
+    fn new(model: &str) -> Self {
+        Self {
+            id: format!("chatcmpl-qwintl-{}", super::util::random_hex(12).unwrap_or_else(|_| sdk::now().to_string())),
+            created: sdk::now() / 1000,
+            model: model.to_string(),
+            started: false,
+            role_sent: false,
+            meaningful: false,
+            usage: None,
+        }
+    }
+
+    fn emit(&mut self, mut delta: Value, finish: Option<&str>) -> Result<()> {
+        if !self.started {
+            sdk::stream_head(200)?;
+            self.started = true;
+        }
+        if !self.role_sent {
+            if let Some(object) = delta.as_object_mut() {
+                if !object.contains_key("role") {
+                    object.insert("role".into(), json!("assistant"));
+                }
+                self.role_sent = true;
+            } else {
+                delta = json!({ "role": "assistant" });
+                self.role_sent = true;
+            }
+        }
+        let mut chunk = json!({
+            "id": self.id,
+            "object": "chat.completion.chunk",
+            "created": self.created,
+            "model": self.model,
+            "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }]
+        });
+        if finish.is_some() {
+            if let Some(usage) = self.usage.take() {
+                chunk["usage"] = usage;
+            }
+        }
+        sdk::stream_event(&chunk)
+    }
+
+    fn emit_usage_only(&mut self) -> Result<()> {
+        if let Some(usage) = self.usage.take() {
+            if !self.started {
+                sdk::stream_head(200)?;
+                self.started = true;
+            }
+            let chunk = json!({
+                "id": self.id,
+                "object": "chat.completion.chunk",
+                "created": self.created,
+                "model": self.model,
+                "choices": [],
+                "usage": usage
+            });
+            sdk::stream_event(&chunk)?;
+        }
+        Ok(())
+    }
+}
+
+fn chunk_error(value: &Value) -> Option<Error> {
+    if value.get("error").is_some_and(|error| !error.is_null()) {
+        return Some(errors::http_error(502, value));
+    }
+    if value.get("success") == Some(&Value::Bool(false)) {
+        return Some(errors::http_error(502, value));
+    }
+    None
+}
+
+/// 归一化上游 delta：补齐 tool_calls 的 index，去掉空串字段。
+fn extract_delta(choice: &Value) -> Option<Value> {
+    let delta = if choice["delta"].is_object() {
+        &choice["delta"]
+    } else if choice["message"].is_object() {
+        &choice["message"]
+    } else {
+        return None;
+    };
+    let mut out = serde_json::Map::new();
+    if let Some(role) = delta.get("role").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        out.insert("role".into(), json!(role));
+    }
+    if let Some(content) = delta.get("content").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        out.insert("content".into(), json!(content));
+    }
+    if let Some(reasoning) = delta.get("reasoning_content").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        out.insert("reasoning_content".into(), json!(reasoning));
+    }
+    if let Some(calls) = delta.get("tool_calls").and_then(|v| v.as_array()).filter(|rows| !rows.is_empty()) {
+        let mut normalized = Vec::with_capacity(calls.len());
+        for (index, call) in calls.iter().enumerate() {
+            let mut item = call.clone();
+            if item.is_object() && item.get("index").is_none() {
+                item["index"] = json!(index);
+            }
+            normalized.push(item);
+        }
+        out.insert("tool_calls".into(), Value::Array(normalized));
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(Value::Object(out))
+    }
+}
+
+fn handle_event(data: &str, out: &mut StreamOut, finished: &mut bool, done: &mut bool) -> Result<()> {
+    let trimmed = data.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed == "[DONE]" {
+        *done = true;
+        return Ok(());
+    }
+    for line in trimmed.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let value: Value = serde_json::from_str(line)
+            .map_err(|_| Error::http(502, "千问国际版流式事件不是有效 JSON"))?;
+        if let Some(error) = chunk_error(&value) {
+            return Err(error);
+        }
+        if let Some(usage) = value.get("usage").filter(|u| u.is_object()) {
+            out.usage = Some(usage.clone());
+        }
+        let Some(choices) = value.get("choices").and_then(|v| v.as_array()) else { continue };
+        if choices.is_empty() {
+            if *finished {
+                out.emit_usage_only()?;
+            }
+            continue;
+        }
+        for choice in choices {
+            if let Some(delta) = extract_delta(choice) {
+                let meaningful = delta.get("content").is_some()
+                    || delta.get("reasoning_content").is_some()
+                    || delta.get("tool_calls").is_some();
+                if meaningful {
+                    out.meaningful = true;
+                }
+                out.emit(delta, None)?;
+            }
+            let finish = choice
+                .get("finish_reason")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty() && *s != "null");
+            if let Some(reason) = finish {
+                if !*finished {
+                    out.emit(json!({}), Some(reason))?;
+                    *finished = true;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_json_completion(value: &Value, out: &mut StreamOut) -> Result<()> {
+    if let Some(error) = chunk_error(value) {
+        return Err(error);
+    }
+    if let Some(usage) = value.get("usage").filter(|u| u.is_object()) {
+        out.usage = Some(usage.clone());
+    }
+    let choices = value
+        .get("choices")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| Error::http(502, "千问国际版响应缺少 choices"))?;
+    for choice in choices {
+        let delta = if choice["message"].is_object() {
+            choice["message"].clone()
+        } else if choice["delta"].is_object() {
+            choice["delta"].clone()
+        } else {
+            continue;
+        };
+        let meaningful = delta.get("content").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty())
+            || delta.get("reasoning_content").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty())
+            || delta["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty());
+        if meaningful {
+            out.meaningful = true;
+        }
+        out.emit(delta, None)?;
+        let finish = choice
+            .get("finish_reason")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty() && *s != "null")
+            .unwrap_or("stop");
+        out.emit(json!({}), Some(finish))?;
+    }
+    out.emit_usage_only()?;
+    sdk::stream_bytes(b"data: [DONE]\n\n")?;
+    Ok(())
+}
+
+fn consume_response(mut response: http::Response, out: &mut StreamOut) -> Result<()> {
+    let content_type = response.headers["content-type"].as_str().unwrap_or("").to_ascii_lowercase();
+    if content_type.contains("application/json") {
+        let bytes = response.bytes(8 * 1024 * 1024)?;
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| Error::http(502, "千问国际版返回的不是合法 JSON"))?;
+        return emit_json_completion(&value, out);
+    }
+    if content_type.contains("text/html") {
+        return Err(Error::http(502, "千问国际版返回了网页而不是模型回答"));
+    }
+    let mut decoder = SseDecoder::default();
+    let mut finished = false;
+    let mut done = false;
+    while let Some(bytes) = response.read()? {
+        for data in decoder.push(&bytes)? {
+            handle_event(&data, out, &mut finished, &mut done)?;
+            if done {
+                break;
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    if !done {
+        for data in decoder.push(b"\n\n")? {
+            handle_event(&data, out, &mut finished, &mut done)?;
+            if done {
+                break;
+            }
+        }
+    }
+    if !out.meaningful {
+        return Err(Error::http(502, "千问国际版未返回任何回答内容"));
+    }
+    if !finished {
+        out.emit(json!({}), Some("stop"))?;
+    }
+    out.emit_usage_only()?;
+    sdk::stream_bytes(b"data: [DONE]\n\n")?;
+    Ok(())
+}
+
+fn finalize_error(mut error: Error, token: &str) -> Error {
+    if account::is_auth_error(&error) {
+        error.status = Some(401);
+        error.code = Some("qwenintl_token_expired".to_string());
+        if !error.message.contains("请重新授权") {
+            error.message = format!("{}（千问国际版登录已失效，请重新授权）", error.message);
+        }
+    }
+    if !token.is_empty() {
+        error.message = error.message.replace(token, "[凭据已隐藏]");
+    }
+    error
+}
+
+pub fn forward(mut params: Value) -> Result<()> {
+    let wire_model = params["wire_model"].as_str().map(str::to_string);
+    let body = sdk::take_body(&mut params).unwrap_or(Value::Null);
+    if !body.is_object() {
+        return Err(Error::http(400, "千问国际版请求体必须是 JSON 对象"));
+    }
+    let requested_model = wire_model
+        .or_else(|| body["model"].as_str().map(str::to_string))
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| Error::http(400, "千问国际版请求缺少模型 model"))?;
+    let messages = build_messages(&body["messages"])?;
+    let upstream_body = build_upstream_body(&requested_model, messages, &body)?;
+    let serialized_len = upstream_body.to_string().len();
+    if serialized_len > MAX_UPSTREAM_BODY_BYTES {
+        return Err(Error::http(
+            413,
+            format!("千问国际版请求体过大（{serialized_len} 字节，上限 {MAX_UPSTREAM_BODY_BYTES} 字节），请缩短上下文"),
+        )
+        .with_code("qwenintl_prompt_budget_exceeded"));
+    }
+
+    let token = account::ensure()?;
+    let url = format!("{}/chat/completions", client::COMPAT_ORIGIN);
+    let mut headers = client::json_headers(&token);
+    headers["Accept"] = json!("text/event-stream");
+    let response = match http::open_timeout("POST", &url, headers, Some(&upstream_body), CHAT_TIMEOUT_MS) {
+        Ok(response) => response,
+        Err(error) => return Err(finalize_error(error, &token)),
+    };
+    if !(200..300).contains(&response.status) {
+        let status = response.status;
+        let bytes = response.bytes(4 * 1024 * 1024)?;
+        let error = errors::from_bytes(status, &bytes);
+        return Err(finalize_error(error, &token));
+    }
+    let mut out = StreamOut::new(&requested_model);
+    match consume_response(response, &mut out) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let error = finalize_error(error, &token);
+            if out.started {
+                sdk::stream_event(&errors::event(&error))?;
+            }
+            Err(error)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_messages_preserves_native_tool_roles() {
+        let messages = json!([
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": [{"type": "text", "text": "查天气"}]},
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "w", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "晴"}
+        ]);
+        let out = build_messages(&messages).unwrap();
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[1]["content"], "查天气");
+        assert_eq!(out[2]["content"], Value::Null);
+        assert_eq!(out[2]["tool_calls"][0]["id"], "c1");
+        assert_eq!(out[3]["role"], "tool");
+        assert_eq!(out[3]["tool_call_id"], "c1");
+    }
+
+    #[test]
+    fn forwards_image_content_parts() {
+        let msgs = json!([{"role": "user", "content": [
+            {"type": "text", "text": "看图"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            {"type": "text", "text": "这啥"}
+        ]}]);
+        let out = build_messages(&msgs).unwrap();
+        let content = out[0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 3);
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(content[1]["image_url"]["url"], "data:image/png;base64,AAAA");
+        assert_eq!(content[2]["text"], "这啥");
+    }
+
+    #[test]
+    fn accepts_image_url_string_and_rejects_missing_url() {
+        let ok = json!([{"role": "user", "content": [{"type": "image_url", "image_url": "data:image/jpeg;base64,BBBB"}]}]);
+        let out = build_messages(&ok).unwrap();
+        assert_eq!(out[0]["content"][0]["image_url"]["url"], "data:image/jpeg;base64,BBBB");
+        let bad = json!([{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}]);
+        let err = build_messages(&bad).unwrap_err();
+        assert_eq!(err.status, Some(400));
+        assert_eq!(err.code.as_deref(), Some("qwenintl_image_invalid"));
+    }
+
+    #[test]
+    fn upstream_body_keeps_tools_and_reasoning() {
+        let body = json!({
+            "model": "qwen-intl-qwen4-max",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "w", "parameters": {"type": "object"}}}],
+            "reasoning_effort": "high",
+            "enable_thinking": true
+        });
+        let out = build_upstream_body("qwen-intl-qwen4-max", build_messages(&body["messages"]).unwrap(), &body).unwrap();
+        assert_eq!(out["model"], "qwen4-max");
+        assert_eq!(out["stream"], true);
+        assert_eq!(out["reasoning_effort"], "high");
+        assert_eq!(out["enable_thinking"], true);
+        assert!(out["tools"].is_array());
+    }
+
+    #[test]
+    fn extracts_reasoning_and_tool_calls() {
+        let choice = json!({
+            "delta": {
+                "role": "assistant",
+                "content": "你好",
+                "reasoning_content": "想一想",
+                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "CurrentTime", "arguments": "{}"}}]
+            },
+            "finish_reason": "null"
+        });
+        let delta = extract_delta(&choice).unwrap();
+        assert_eq!(delta["reasoning_content"], "想一想");
+        assert_eq!(delta["content"], "你好");
+        assert_eq!(delta["tool_calls"][0]["index"], 0);
+        assert_eq!(delta["tool_calls"][0]["function"]["name"], "CurrentTime");
+    }
+}
