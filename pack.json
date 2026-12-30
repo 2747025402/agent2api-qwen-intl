@@ -2,7 +2,7 @@
   "id": "agent2api-wasm-qwen-intl",
   "name": "千问国际版",
   "description": "千问国际版（chat.qwen.ai）Agent2API 接入：OAuth 设备授权或粘贴桌面端订阅凭据登录，原生 OpenAI 兼容 SSE 对话（tools/tool_calls、reasoning_content、图片输入、百万上下文），支持令牌自动续期。走 api.qwen.ai 会员兼容通道，不受网页端 aliyun WAF 拦截。",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "protocol": 1,
   "license": "AGPL-3.0-only",
   "provider_category": "agent",

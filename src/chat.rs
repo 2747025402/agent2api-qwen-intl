@@ -123,28 +123,57 @@ fn content_value(content: &Value) -> Result<Value> {
     }
 }
 
-fn build_upstream_body(requested_model: &str, messages: Vec<Value>, body: &Value) -> Result<Value> {
+fn build_upstream_body(
+    requested_model: &str,
+    mut messages: Vec<Value>,
+    body: &Value,
+    bridge: Option<&super::bridge::Bridge>,
+) -> Result<Value> {
     let model = models::resolve_model(requested_model);
     let mut out = json!({
         "model": model,
-        "messages": messages,
+        "messages": messages.clone(),
         "stream": true,
         "stream_options": { "include_usage": true }
     });
-    if let Some(tools) = body.get("tools").filter(|v| !v.is_null()) {
+    if let Some(bridge) = bridge {
+        // 工具数超过上游原生上限：改用文本协议，工具声明写进 system 指令。
+        let instruction = bridge.instruction();
+        let mut injected = false;
+        if let Some(first) = messages.first_mut() {
+            if first["role"] == "system" {
+                let merged = match first["content"].as_str() {
+                    Some(existing) => format!("{instruction}\n{existing}"),
+                    None => instruction.clone(),
+                };
+                first["content"] = json!(merged);
+                injected = true;
+            }
+        }
+        if !injected {
+            messages.insert(0, json!({ "role": "system", "content": instruction }));
+        }
+        out["messages"] = json!(messages);
+    } else if let Some(tools) = body.get("tools").filter(|v| !v.is_null()) {
         let rows = tools.as_array().ok_or_else(|| Error::http(400, "千问国际版 tools 必须是数组"))?;
-        if rows.len() > MAX_TOOLS {
-            return Err(Error::http(400, format!("千问国际版 tools 最多 {MAX_TOOLS} 个")));
-        }
-        if !rows.is_empty() {
-            out["tools"] = tools.clone();
+        // tool_choice=none 表示本轮禁用工具：不下发 tools，避免超量时被上游拒绝。
+        let disabled = body["tool_choice"].as_str() == Some("none");
+        if !disabled {
+            if rows.len() > MAX_TOOLS {
+                return Err(Error::http(400, format!("千问国际版 tools 最多 {MAX_TOOLS} 个")));
+            }
+            if !rows.is_empty() {
+                out["tools"] = tools.clone();
+            }
         }
     }
-    if let Some(choice) = body.get("tool_choice").filter(|v| !v.is_null()) {
-        out["tool_choice"] = choice.clone();
-    }
-    if let Some(parallel) = body.get("parallel_tool_calls").filter(|v| v.is_boolean()) {
-        out["parallel_tool_calls"] = parallel.clone();
+    if bridge.is_none() {
+        if let Some(choice) = body.get("tool_choice").filter(|v| !v.is_null()) {
+            out["tool_choice"] = choice.clone();
+        }
+        if let Some(parallel) = body.get("parallel_tool_calls").filter(|v| v.is_boolean()) {
+            out["parallel_tool_calls"] = parallel.clone();
+        }
     }
     for key in [
         "max_tokens",
@@ -213,6 +242,10 @@ struct StreamOut {
     role_sent: bool,
     meaningful: bool,
     usage: Option<Value>,
+    /// 工具数超过上游上限时启用：把正文累积起来，结束时还原成原生 tool_calls。
+    bridge: Option<super::bridge::Bridge>,
+    pending: String,
+    pending_reasoning: String,
 }
 
 impl StreamOut {
@@ -225,7 +258,51 @@ impl StreamOut {
             role_sent: false,
             meaningful: false,
             usage: None,
+            bridge: None,
+            pending: String::new(),
+            pending_reasoning: String::new(),
         }
+    }
+
+    fn with_bridge(mut self, bridge: Option<super::bridge::Bridge>) -> Self {
+        self.bridge = bridge;
+        self
+    }
+
+    /// 桥接模式下的收尾：把累积的正文还原成 tool_calls 或纯文本。
+    fn finish(&mut self, reason: &str) -> Result<()> {
+        if let Some(bridge) = self.bridge.as_ref() {
+            // 模型偶尔把约定的 JSON 写进思考内容、正文留空，这里一并兜底。
+            let mut message = bridge.parse_calls(&self.pending)?;
+            if message.is_none() && bridge.has_marker(&self.pending_reasoning) {
+                message = bridge.parse_calls(&self.pending_reasoning)?;
+            }
+            self.pending.clear();
+            self.pending_reasoning.clear();
+            match message {
+                Some(message) => {
+                    if let Some(calls) = message["tool_calls"].as_array() {
+                        self.emit(json!({ "tool_calls": calls }), Some("tool_calls"))?;
+                        return Ok(());
+                    }
+                    let content = message["content"].as_str().unwrap_or("").to_string();
+                    self.emit(json!({ "content": content }), Some("stop"))?;
+                    return Ok(());
+                }
+                None => {
+                    if bridge.has_marker(&self.pending) {
+                        return Err(Error::http(502, "上游返回了不完整的工具调用"));
+                    }
+                    if bridge.forced() {
+                        return Err(Error::http(502, "上游没有按要求调用工具"));
+                    }
+                    let content = std::mem::take(&mut self.pending);
+                    self.emit(json!({ "content": content }), Some("stop"))?;
+                    return Ok(());
+                }
+            }
+        }
+        self.emit(json!({}), Some(reason))
     }
 
     fn emit(&mut self, mut delta: Value, finish: Option<&str>) -> Result<()> {
@@ -359,7 +436,25 @@ fn handle_event(data: &str, out: &mut StreamOut, finished: &mut bool, done: &mut
                 if meaningful {
                     out.meaningful = true;
                 }
-                out.emit(delta, None)?;
+                if out.bridge.is_some() {
+                    // 桥接模式：正文累积待还原，思考内容照常流式回传。
+                    if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
+                        out.pending.push_str(content);
+                    }
+                    if let Some(reasoning) = delta.get("reasoning_content").and_then(|v| v.as_str()) {
+                        out.pending_reasoning.push_str(reasoning);
+                    }
+                    let mut passthrough = delta.clone();
+                    if let Some(object) = passthrough.as_object_mut() {
+                        object.remove("content");
+                        object.remove("tool_calls");
+                    }
+                    if passthrough.as_object().is_some_and(|o| !o.is_empty()) {
+                        out.emit(passthrough, None)?;
+                    }
+                } else {
+                    out.emit(delta, None)?;
+                }
             }
             let finish = choice
                 .get("finish_reason")
@@ -367,7 +462,7 @@ fn handle_event(data: &str, out: &mut StreamOut, finished: &mut bool, done: &mut
                 .filter(|s| !s.is_empty() && *s != "null");
             if let Some(reason) = finish {
                 if !*finished {
-                    out.emit(json!({}), Some(reason))?;
+                    out.finish(reason)?;
                     *finished = true;
                 }
             }
@@ -401,13 +496,30 @@ fn emit_json_completion(value: &Value, out: &mut StreamOut) -> Result<()> {
         if meaningful {
             out.meaningful = true;
         }
-        out.emit(delta, None)?;
+        if out.bridge.is_some() {
+            if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
+                out.pending.push_str(content);
+            }
+            if let Some(reasoning) = delta.get("reasoning_content").and_then(|v| v.as_str()) {
+                out.pending_reasoning.push_str(reasoning);
+            }
+            let mut passthrough = delta.clone();
+            if let Some(object) = passthrough.as_object_mut() {
+                object.remove("content");
+                object.remove("tool_calls");
+            }
+            if passthrough.as_object().is_some_and(|o| !o.is_empty()) {
+                out.emit(passthrough, None)?;
+            }
+        } else {
+            out.emit(delta, None)?;
+        }
         let finish = choice
             .get("finish_reason")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty() && *s != "null")
             .unwrap_or("stop");
-        out.emit(json!({}), Some(finish))?;
+        out.finish(finish)?;
     }
     out.emit_usage_only()?;
     sdk::stream_bytes(b"data: [DONE]\n\n")?;
@@ -451,7 +563,7 @@ fn consume_response(mut response: http::Response, out: &mut StreamOut) -> Result
         return Err(Error::http(502, "千问国际版未返回任何回答内容"));
     }
     if !finished {
-        out.emit(json!({}), Some("stop"))?;
+        out.finish("stop")?;
     }
     out.emit_usage_only()?;
     sdk::stream_bytes(b"data: [DONE]\n\n")?;
@@ -483,7 +595,8 @@ pub fn forward(mut params: Value) -> Result<()> {
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| Error::http(400, "千问国际版请求缺少模型 model"))?;
     let messages = build_messages(&body["messages"])?;
-    let upstream_body = build_upstream_body(&requested_model, messages, &body)?;
+    let bridge = super::bridge::Bridge::build(&body)?;
+    let upstream_body = build_upstream_body(&requested_model, messages, &body, bridge.as_ref())?;
     let serialized_len = upstream_body.to_string().len();
     if serialized_len > MAX_UPSTREAM_BODY_BYTES {
         return Err(Error::http(
@@ -507,7 +620,7 @@ pub fn forward(mut params: Value) -> Result<()> {
         let error = errors::from_bytes(status, &bytes);
         return Err(finalize_error(error, &token));
     }
-    let mut out = StreamOut::new(&requested_model);
+    let mut out = StreamOut::new(&requested_model).with_bridge(bridge);
     match consume_response(response, &mut out) {
         Ok(()) => Ok(()),
         Err(error) => {
@@ -580,11 +693,7 @@ mod tests {
             "n": 4,
             "response_format": {"type": "json_object"}
         });
-        let out = build_upstream_body(
-            "qwen3.8-max",
-            build_messages(&body["messages"]).unwrap(),
-            &body,
-        )
+        let out = build_upstream_body("qwen3.8-max", build_messages(&body["messages"]).unwrap(), &body, None)
         .unwrap();
         assert_eq!(out["temperature"], 1.0);
         assert_eq!(out["top_p"], 0.95);
@@ -604,11 +713,7 @@ mod tests {
             "n": 1,
             "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "object"}}}
         });
-        let out = build_upstream_body(
-            "qwen3.8-max",
-            build_messages(&body["messages"]).unwrap(),
-            &body,
-        )
+        let out = build_upstream_body("qwen3.8-max", build_messages(&body["messages"]).unwrap(), &body, None)
         .unwrap();
         assert_eq!(out["temperature"], 0.7);
         assert_eq!(out["top_p"], 0.9);
@@ -624,7 +729,7 @@ mod tests {
             "reasoning_effort": "high",
             "enable_thinking": true
         });
-        let out = build_upstream_body("qwen-intl-qwen4-max", build_messages(&body["messages"]).unwrap(), &body).unwrap();
+        let out = build_upstream_body("qwen-intl-qwen4-max", build_messages(&body["messages"]).unwrap(), &body, None).unwrap();
         assert_eq!(out["model"], "qwen4-max");
         assert_eq!(out["stream"], true);
         assert_eq!(out["reasoning_effort"], "high");

@@ -14,6 +14,7 @@
 //! `grant_type=refresh_token&client_id=qwen-desktop&refresh_token=...`。
 
 mod account;
+mod bridge;
 mod chat;
 mod client;
 mod errors;

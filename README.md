@@ -16,17 +16,26 @@
 
 > 不走 `chat.qwen.ai/api/v2/chat/completions`：那条网页端接口会触发 aliyun WAF（`RGV587` / `FAIL_SYS_USER_VALIDATE`）挑战，纯 HTTP 无法稳定调用。
 
-## 重要：两个会伪装成「会员不足」的坑
+## 重要：三个会伪装成「会员不足 / 无效请求」的坑
 
-`api.qwen.ai/compatible-mode/v1` 把下面两类问题统一回成
-`403 membership required: upgrade your plan`，**与会员等级无关**：
+`api.qwen.ai/compatible-mode/v1` 把下面这些限制都回成误导性文案，**与会员等级无关**：
 
 1. **参数越界**：`temperature ≥ 2`、`top_p > 1`、`presence/frequency_penalty > 2`、`n > 1`、
-   `response_format=json_object`、图片宽或高 < 10 像素。
+   `response_format=json_object`、图片宽或高 < 10 像素 → 回 `403 membership required: upgrade your plan`。
    插件已把参数夹回 `temperature ≤ 1.0`、`top_p ≤ 0.95`、`penalty ∈ [-2, 2]`、`n=1`，
    并把 `json_object` 改写成 `json_schema`；图片尺寸过小时直接返回可操作的 400。
-2. **设备凭据类型不对**：用 `qwen-code-cli` 的设备令牌调用会员通道，**任何请求**都是这条 403；
+2. **设备凭据类型不对**：用 `qwen-code-cli` 的设备令牌调用会员通道，**任何请求**都是那条 403；
    `qwen-desktop` 的令牌才正常。插件默认用 `qwen-desktop` 申请设备码并续期。
+3. **tools 超过 128 个**：回 `400 tools must be a valid array of tool definitions`（实测 128 通过、129 失败，
+   与体积无关）。DSH 这类客户端一次带 200~300 个工具（内置 + MCP），所以插件在超过 128 个时自动切到
+   **工具桥**：把工具声明写进 system 指令，让模型输出约定的 JSON，插件再还原成原生 `tool_calls`，
+   客户端无感。≤128 个仍走原生 `tools`。
+
+## 工具桥（tools > 128）
+
+超过 128 个工具时，请求里不再下发 `tools` 字段，改为在 system 指令里附上全部工具定义和调用约定；
+上游返回的正文被累积起来，结束时解析成 `tool_calls`（`finish_reason: tool_calls`）或普通文本。
+`tool_choice: none` 直接不下发工具；`tool_choice: required` 与指定工具名在桥接模式下同样生效。
 
 ## 构建
 
