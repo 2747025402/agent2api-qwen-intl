@@ -1,4 +1,10 @@
 //! 千问国际版错误分类（对齐宿主 error_rules 分类名）。
+//!
+//! 注意：上游 `api.qwen.ai/compatible-mode/v1` 把**参数越界**统一回成
+//! `403 membership required: upgrade your plan`（已实测：temperature ≥ 2、
+//! top_p > 1、presence/frequency_penalty > 2、n > 1、response_format=json_object、
+//! 图片宽或高 < 10 像素，都会得到这条文案）。它不是会员等级问题，
+//! 所以这里不再把它当"会员不足"，而是归到参数/能力类并给出可操作提示。
 
 use agent2api_wasm_sdk::{json, Error, Value};
 
@@ -28,6 +34,22 @@ pub fn message(body: &Value) -> String {
     "上游错误".to_string()
 }
 
+/// 去掉上游错误文本里重复的 "上游返回 NNN: " 前缀，避免宿主再包一层时出现三重前缀。
+fn strip_prefix(raw: &str) -> String {
+    let mut text = raw.trim().to_string();
+    loop {
+        let trimmed = text.trim_start();
+        let Some(rest) = trimmed.strip_prefix("上游返回 ") else { break };
+        let Some((_, tail)) = rest.split_once(':') else { break };
+        let tail = tail.trim();
+        if tail.is_empty() {
+            break;
+        }
+        text = tail.to_string();
+    }
+    text
+}
+
 pub fn code_of(body: &Value) -> Option<String> {
     let code = body
         .get("error")
@@ -43,20 +65,21 @@ pub fn code_of(body: &Value) -> Option<String> {
     }
 }
 
+/// 这条 `403 membership required` 文案是否其实是参数越界。
+fn looks_like_parameter_guard(lower: &str) -> bool {
+    lower.contains("membership required") || lower.contains("upgrade your plan")
+}
+
 pub fn classify(status: u16, body: &Value) -> Value {
-    let raw = message(body);
+    let raw = strip_prefix(&message(body));
     let code = code_of(body);
     let lower = format!(
         "{} {}",
         raw.to_ascii_lowercase(),
         code.clone().unwrap_or_default().to_ascii_lowercase()
     );
-    let base = format!("上游返回 {status}: {raw}");
-    let is_membership = lower.contains("membership required")
-        || lower.contains("upgrade your plan")
-        || lower.contains("membership")
-        || lower.contains("subscription required");
-    let is_auth = !is_membership
+    let parameter_guard = looks_like_parameter_guard(&lower);
+    let is_auth = !parameter_guard
         && (status == 401
             || code.as_deref() == Some("PROXY_TOKEN_INVALID")
             || code.as_deref() == Some("invalid_token")
@@ -65,30 +88,35 @@ pub fn classify(status: u16, body: &Value) -> Value {
             || lower.contains("invalid_token")
             || lower.contains("token algorithm")
             || lower.contains("invalid token"));
-    let is_quota = status == 429
-        || status == 402
-        || lower.contains("quota")
-        || lower.contains("insufficient")
-        || lower.contains("rate limit")
-        || lower.contains("ratelimit")
-        || lower.contains("too many requests");
+    let is_quota = !parameter_guard
+        && (status == 429
+            || status == 402
+            || lower.contains("quota")
+            || lower.contains("insufficient")
+            || lower.contains("rate limit")
+            || lower.contains("ratelimit")
+            || lower.contains("too many requests"));
     let is_content = lower.contains("content_filter")
         || lower.contains("content policy")
         || lower.contains("inappropriate")
         || lower.contains("data_inspection");
-    let (kind, message): (&str, String) = if is_membership {
+    let (kind, message): (&str, String) = if parameter_guard {
         (
             "fatal",
-            format!("{base}；当前账号会员等级不包含该能力（如图片输入），文本对话仍可用"),
+            format!(
+                "{raw}；该文案常由参数越界或设备凭据类型不对触发：temperature ≥ 2、top_p > 1、\
+                 presence/frequency_penalty > 2、n > 1、response_format=json_object、图片宽或高 < 10 像素；\
+                 用 qwen-code-cli 设备令牌调用会员通道也会得到这条文案，请改用 qwen-desktop 凭据"
+            ),
         )
     } else if is_auth {
-        ("token_expired", format!("{base}；千问国际版登录已失效，请重新授权"))
+        ("token_expired", format!("{raw}；千问国际版登录已失效，请重新授权"))
     } else if is_quota {
-        ("quota_limited", base)
+        ("quota_limited", raw)
     } else if is_content {
-        ("content_blocked", format!("{base}；内容被上游安全策略拒绝（非账号失效）"))
+        ("content_blocked", format!("{raw}；内容被上游安全策略拒绝（非账号失效）"))
     } else {
-        ("fatal", base)
+        ("fatal", raw)
     };
     json!({
         "kind": kind,
@@ -118,7 +146,14 @@ pub fn http_error(status: u16, body: &Value) -> Error {
         }
         _ => {}
     }
+    if parameter_guard_of(&class) {
+        error.code = Some("qwenintl_parameter_rejected".to_string());
+    }
     error
+}
+
+fn parameter_guard_of(class: &Value) -> bool {
+    class["message"].as_str().is_some_and(|message| message.contains("参数越界"))
 }
 
 pub fn from_bytes(status: u16, bytes: &[u8]) -> Error {
@@ -155,5 +190,17 @@ mod tests {
     fn rate_limit_is_quota() {
         let body = json!({"error":{"message":"Rate limit exceeded"}});
         assert_eq!(classify(429, &body)["kind"], "quota_limited");
+    }
+
+    #[test]
+    fn membership_text_is_parameter_guard_not_auth() {
+        let body = json!({"error":{"message":"membership required: upgrade your plan"}});
+        let class = classify(403, &body);
+        assert_eq!(class["kind"], "fatal");
+        assert!(class["message"].as_str().unwrap().contains("参数越界"));
+        let error = http_error(403, &body);
+        assert_eq!(error.status, Some(403));
+        assert_eq!(error.code.as_deref(), Some("qwenintl_parameter_rejected"));
+        assert!(!error.message.contains("登录已失效"));
     }
 }

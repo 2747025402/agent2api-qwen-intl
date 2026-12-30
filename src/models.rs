@@ -19,6 +19,10 @@ pub const CATALOG: &[ModelSpec] = &[
     ModelSpec { id: "qwen4-max", name: "Qwen4-Max", context: 1_000_000, max_output: 128_000, images: true },
     ModelSpec { id: "qwen3.8-max", name: "Qwen3.8-Max", context: 1_000_000, max_output: 128_000, images: true },
     ModelSpec { id: "qwen3.8-flash", name: "Qwen3.8-Flash", context: 1_000_000, max_output: 128_000, images: true },
+    // 带 qwen-intl- 前缀的别名：同名模型在多 provider 间共享时，用它可唯一定位到本插件。
+    ModelSpec { id: "qwen-intl-qwen4-max", name: "Qwen4-Max (intl)", context: 1_000_000, max_output: 128_000, images: true },
+    ModelSpec { id: "qwen-intl-qwen3.8-max", name: "Qwen3.8-Max (intl)", context: 1_000_000, max_output: 128_000, images: true },
+    ModelSpec { id: "qwen-intl-qwen3.8-flash", name: "Qwen3.8-Flash (intl)", context: 1_000_000, max_output: 128_000, images: true },
 ];
 
 pub fn public_catalog() -> Vec<Value> {
@@ -94,6 +98,13 @@ pub fn refresh(_params: &Value) -> Result<Value> {
             if out.is_empty() {
                 public_catalog()
             } else {
+                // 上游目录 + 本插件的 qwen-intl- 前缀别名，便于在同名模型共享时唯一定位。
+                for alias in public_catalog() {
+                    let id = alias["id"].as_str().unwrap_or("");
+                    if id.starts_with("qwen-intl-") {
+                        out.push(alias);
+                    }
+                }
                 out
             }
         }
@@ -129,6 +140,6 @@ mod tests {
         assert_eq!(resolve_model("qwen-intl-qwen4-max"), "qwen4-max");
         assert_eq!(resolve_model("qwen3.8-max"), "qwen3.8-max");
         assert_eq!(resolve_model(""), "qwen3.8-max");
-        assert_eq!(public_catalog().len(), 3);
+        assert!(public_catalog().iter().any(|m| m["id"] == "qwen-intl-qwen3.8-max"));
     }
 }

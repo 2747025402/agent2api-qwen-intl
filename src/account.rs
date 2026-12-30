@@ -32,7 +32,9 @@ pub fn refresh_of(secret: &Value) -> String {
 pub fn client_id_of(secret: &Value) -> String {
     let explicit = text(secret, &["clientId", "client_id"]);
     if explicit.is_empty() {
-        client::CLIENT_CLI.to_string()
+        // 默认用桌面端 client：qwen-code-cli 的设备令牌在 api.qwen.ai 会员通道会被
+        // 一律回成 `403 membership required`，桌面端 client 才能正常调用。
+        client::CLIENT_DESKTOP.to_string()
     } else {
         explicit
     }

@@ -6,6 +6,11 @@
 //! - 流式与非流式均可用（插件统一走上游 SSE，再按 OpenAI chunk 回给宿主）；
 //! - 支持 `enable_thinking` 与 `reasoning_effort`（low/medium/high/xhigh）；
 //! - 与网页端 `chat.qwen.ai/api/v2/chat/completions` 不同，不受 aliyun WAF 拦截。
+//!
+//! 注意：上游把参数越界统一回成 `403 membership required: upgrade your plan`
+//! （实测：temperature ≥ 2、top_p > 1、presence/frequency_penalty > 2、n > 1、
+//! response_format=json_object、图片宽或高 < 10 像素）。所以这里先把参数夹紧，
+//! 图片尺寸也提前校验，避免把参数问题伪装成会员/权限问题。
 
 use agent2api_wasm_sdk::{self as sdk, http, json, sse::SseDecoder, Error, Result, Value};
 
@@ -14,7 +19,7 @@ use super::{account, client, errors, models};
 const CHAT_TIMEOUT_MS: u64 = 600_000;
 const MAX_UPSTREAM_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MESSAGES: usize = 2000;
-const MAX_TOOLS: usize = 256;
+const MAX_TOOLS: usize = 2000;
 
 /// 规范化 messages：保留 OpenAI 原生字段（tool_calls / tool_call_id / name / content 数组）。
 fn build_messages(messages: &Value) -> Result<Vec<Value>> {
@@ -84,6 +89,7 @@ fn content_value(content: &Value) -> Result<Value> {
                             return Err(Error::http(400, "千问国际版图片块缺少 image_url.url")
                                 .with_code("qwenintl_image_invalid"));
                         }
+                        super::image::check(url)?;
                         out.push(json!({ "type": "image_url", "image_url": { "url": url } }));
                         has_image = true;
                     }
@@ -96,6 +102,7 @@ fn content_value(content: &Value) -> Result<Value> {
                             return Err(Error::http(400, "千问国际版图片块缺少 image_url")
                                 .with_code("qwenintl_image_invalid"));
                         }
+                        super::image::check(url)?;
                         out.push(json!({ "type": "image_url", "image_url": { "url": url } }));
                         has_image = true;
                     }
@@ -147,12 +154,55 @@ fn build_upstream_body(requested_model: &str, messages: Vec<Value>, body: &Value
         "stop",
         "reasoning_effort",
         "enable_thinking",
+        "n",
+        "presence_penalty",
+        "frequency_penalty",
+        "response_format",
     ] {
         if let Some(value) = body.get(key).filter(|v| !v.is_null()) {
             out[key] = value.clone();
         }
     }
+    clamp_params(&mut out);
     Ok(out)
+}
+
+/// 把客户端传来的越界参数夹回上游接受的范围。
+fn clamp_params(out: &mut Value) {
+    fn number(value: &Value) -> Option<f64> {
+        value.as_f64().filter(|n| n.is_finite())
+    }
+    if let Some(temperature) = out.get("temperature").and_then(number) {
+        let clamped = temperature.clamp(0.0, 1.0);
+        if (clamped - temperature).abs() > f64::EPSILON {
+            out["temperature"] = json!(clamped);
+        }
+    }
+    if let Some(top_p) = out.get("top_p").and_then(number) {
+        let clamped = top_p.clamp(0.0, 0.95);
+        if (clamped - top_p).abs() > f64::EPSILON {
+            out["top_p"] = json!(clamped);
+        }
+    }
+    for key in ["presence_penalty", "frequency_penalty"] {
+        if let Some(penalty) = out.get(key).and_then(number) {
+            let clamped = penalty.clamp(-2.0, 2.0);
+            if (clamped - penalty).abs() > f64::EPSILON {
+                out[key] = json!(clamped);
+            }
+        }
+    }
+    // 上游只支持单候选；n>1 会得到误导性的 403。
+    if out.get("n").is_some_and(|n| n.as_i64().is_some_and(|n| n > 1)) {
+        out["n"] = json!(1);
+    }
+    // response_format=json_object 不被接受，改写成等价的 json_schema。
+    if out.pointer("/response_format/type").and_then(Value::as_str) == Some("json_object") {
+        out["response_format"] = json!({
+            "type": "json_schema",
+            "json_schema": { "name": "response", "schema": { "type": "object", "additionalProperties": true } }
+        });
+    }
 }
 
 struct StreamOut {
@@ -516,6 +566,53 @@ mod tests {
         let err = build_messages(&bad).unwrap_err();
         assert_eq!(err.status, Some(400));
         assert_eq!(err.code.as_deref(), Some("qwenintl_image_invalid"));
+    }
+
+    #[test]
+    fn clamps_parameters_the_upstream_rejects() {
+        let body = json!({
+            "model": "qwen3.8-max",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 2.5,
+            "top_p": 1.5,
+            "presence_penalty": 3,
+            "frequency_penalty": -4,
+            "n": 4,
+            "response_format": {"type": "json_object"}
+        });
+        let out = build_upstream_body(
+            "qwen3.8-max",
+            build_messages(&body["messages"]).unwrap(),
+            &body,
+        )
+        .unwrap();
+        assert_eq!(out["temperature"], 1.0);
+        assert_eq!(out["top_p"], 0.95);
+        assert_eq!(out["presence_penalty"], 2.0);
+        assert_eq!(out["frequency_penalty"], -2.0);
+        assert_eq!(out["n"], 1);
+        assert_eq!(out["response_format"]["type"], "json_schema");
+    }
+
+    #[test]
+    fn keeps_in_range_parameters_untouched() {
+        let body = json!({
+            "model": "qwen3.8-max",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "n": 1,
+            "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "object"}}}
+        });
+        let out = build_upstream_body(
+            "qwen3.8-max",
+            build_messages(&body["messages"]).unwrap(),
+            &body,
+        )
+        .unwrap();
+        assert_eq!(out["temperature"], 0.7);
+        assert_eq!(out["top_p"], 0.9);
+        assert_eq!(out["response_format"]["type"], "json_schema");
     }
 
     #[test]

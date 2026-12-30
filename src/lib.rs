@@ -17,6 +17,7 @@ mod account;
 mod chat;
 mod client;
 mod errors;
+mod image;
 mod login;
 mod login_state;
 mod models;

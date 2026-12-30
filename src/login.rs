@@ -88,7 +88,7 @@ pub fn start(params: &Value) -> Result<Value> {
     let client_id = params["payload"]["clientId"]
         .as_str()
         .filter(|s| matches!(*s, client::CLIENT_CLI | client::CLIENT_DESKTOP))
-        .unwrap_or(client::CLIENT_CLI);
+        .unwrap_or(client::CLIENT_DESKTOP);
     let device = client::request_device_code(client_id)?;
     let device_code = device["device_code"].as_str().unwrap_or("").to_string();
     let user_code = device["user_code"].as_str().unwrap_or("").to_string();
@@ -172,7 +172,7 @@ pub fn poll(params: &Value) -> Result<Value> {
     if sdk::now() < value["nextPollAt"].as_i64().unwrap_or(0) {
         return Ok(sdk::login::pending(None));
     }
-    let client_id = value["clientId"].as_str().unwrap_or(client::CLIENT_CLI);
+    let client_id = value["clientId"].as_str().unwrap_or(client::CLIENT_DESKTOP);
     let device_code = value["deviceCode"].as_str().unwrap_or("");
     if device_code.is_empty() {
         return Err(Error::http(409, "千问国际版设备码状态丢失，请重新发起登录"));
