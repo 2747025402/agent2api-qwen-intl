@@ -272,13 +272,13 @@ impl StreamOut {
     /// 桥接模式下的收尾：把累积的正文还原成 tool_calls 或纯文本。
     fn finish(&mut self, reason: &str) -> Result<()> {
         if let Some(bridge) = self.bridge.as_ref() {
+            let pending = std::mem::take(&mut self.pending);
+            let reasoning = std::mem::take(&mut self.pending_reasoning);
             // 模型偶尔把约定的 JSON 写进思考内容、正文留空，这里一并兜底。
-            let mut message = bridge.parse_calls(&self.pending)?;
-            if message.is_none() && bridge.has_marker(&self.pending_reasoning) {
-                message = bridge.parse_calls(&self.pending_reasoning)?;
+            let mut message = bridge.parse_calls(&pending)?;
+            if message.is_none() && bridge.has_marker(&reasoning) {
+                message = bridge.parse_calls(&reasoning)?;
             }
-            self.pending.clear();
-            self.pending_reasoning.clear();
             match message {
                 Some(message) => {
                     if let Some(calls) = message["tool_calls"].as_array() {
@@ -290,14 +290,13 @@ impl StreamOut {
                     return Ok(());
                 }
                 None => {
-                    if bridge.has_marker(&self.pending) {
+                    if bridge.has_marker(&pending) {
                         return Err(Error::http(502, "上游返回了不完整的工具调用"));
                     }
                     if bridge.forced() {
                         return Err(Error::http(502, "上游没有按要求调用工具"));
                     }
-                    let content = std::mem::take(&mut self.pending);
-                    self.emit(json!({ "content": content }), Some("stop"))?;
+                    self.emit(json!({ "content": pending }), Some("stop"))?;
                     return Ok(());
                 }
             }
