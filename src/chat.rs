@@ -274,9 +274,9 @@ impl StreamOut {
         if let Some(bridge) = self.bridge.as_ref() {
             let pending = std::mem::take(&mut self.pending);
             let reasoning = std::mem::take(&mut self.pending_reasoning);
-            // 模型偶尔把约定的 JSON 写进思考内容、正文留空，这里一并兜底。
+            // 模型偶尔把工具调用写进思考内容、正文留空，这里一并兜底。
             let mut message = bridge.parse_calls(&pending)?;
-            if message.is_none() && bridge.has_marker(&reasoning) {
+            if message.is_none() {
                 message = bridge.parse_calls(&reasoning)?;
             }
             match message {
@@ -290,7 +290,7 @@ impl StreamOut {
                     return Ok(());
                 }
                 None => {
-                    if bridge.has_marker(&pending) {
+                    if bridge.has_marker(&pending) || pending.contains("<tool_call>") {
                         return Err(Error::http(502, "上游返回了不完整的工具调用"));
                     }
                     if bridge.forced() {

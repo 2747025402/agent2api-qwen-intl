@@ -91,7 +91,21 @@ Tool use is {}. Parallel use is {}. Allowed names: {}. Definitions: {}.\n",
 
     /// 尝试从模型正文里解析出工具调用。返回 `Ok(Some(message))` 表示解析成功，
     /// `Ok(None)` 表示这段文本里没有调用（按普通回答处理）。
+    ///
+    /// 模型不一定遵守约定的 JSON：Qwen 训练时见过自己的函数调用格式
+    /// `<tool_call><function=NAME><parameter=KEY>value</parameter></function></tool_call>`，
+    /// 实际会时不时输出这种文本，所以这里两种格式都认。
     pub fn parse_calls(&self, text: &str) -> Result<Option<Value>> {
+        if let Some(message) = self.parse_marker_calls(text)? {
+            return Ok(Some(message));
+        }
+        if let Some(message) = self.parse_tag_calls(text)? {
+            return Ok(Some(message));
+        }
+        Ok(None)
+    }
+
+    fn parse_marker_calls(&self, text: &str) -> Result<Option<Value>> {
         let trimmed = strip_fences(text.trim());
         let parsed: Option<Value> = serde_json::from_str(trimmed).ok().or_else(|| {
             let start = trimmed.find('{')?;
@@ -108,9 +122,6 @@ Tool use is {}. Parallel use is {}. Allowed names: {}. Definitions: {}.\n",
             .as_array()
             .filter(|calls| !calls.is_empty())
             .ok_or_else(|| Error::http(502, "上游工具调用格式无效"))?;
-        if !self.parallel && calls.len() > 1 {
-            return Err(Error::http(502, "上游未遵守禁止并行工具的选项"));
-        }
         let mut normalized = Vec::with_capacity(calls.len());
         for (index, call) in calls.iter().enumerate() {
             let name = call["name"].as_str().unwrap_or("");
@@ -121,20 +132,89 @@ Tool use is {}. Parallel use is {}. Allowed names: {}. Definitions: {}.\n",
             } else {
                 return Err(Error::http(502, "上游工具调用缺少参数"));
             };
-            if !self.names.iter().any(|n| n == name) || arguments.len() > 256 * 1024 {
-                return Err(Error::http(502, "上游返回了未声明的工具或无效参数"));
+            normalized.push(self.call(index, name, arguments)?);
+        }
+        self.finish_calls(normalized)
+    }
+
+    /// 解析 Qwen 原生的文本工具调用格式：
+    /// `<tool_call>\n<function=NAME>\n<parameter=KEY>\n值\n</parameter>\n</function>\n</tool_call>`
+    fn parse_tag_calls(&self, text: &str) -> Result<Option<Value>> {
+        let mut normalized = Vec::new();
+        let mut rest = text;
+        while let Some(start) = rest.find("<tool_call>") {
+            let after = &rest[start + "<tool_call>".len()..];
+            let (block, tail) = match after.find("</tool_call>") {
+                Some(end) => (&after[..end], &after[end + "</tool_call>".len()..]),
+                // 没有闭合标签说明流被截断（例如 max_tokens 用尽），此时参数不完整，
+                // 宁可按失败处理让客户端重试，也不要把半个调用交给客户端执行。
+                None => {
+                    return Err(Error::http(502, "上游返回了不完整的工具调用"));
+                }
+            };
+            if let Some((name, arguments)) = self.parse_tag_block(block) {
+                normalized.push(self.call(normalized.len(), &name, arguments)?);
             }
-            normalized.push(json!({
-                "index": index,
-                "id": format!("call_{}_{index}", self.marker),
-                "type": "function",
-                "function": { "name": name, "arguments": arguments }
-            }));
+            rest = tail;
+            if rest.is_empty() {
+                break;
+            }
+        }
+        self.finish_calls(normalized)
+    }
+
+    fn parse_tag_block(&self, block: &str) -> Option<(String, String)> {
+        let open = block.find("<function=")?;
+        let rest = &block[open + "<function=".len()..];
+        let close = rest.find('>')?;
+        let name = rest[..close].trim().trim_matches('"').to_string();
+        let mut parameters = serde_json::Map::new();
+        let mut body = &rest[close + 1..];
+        while let Some(start) = body.find("<parameter=") {
+            let after = &body[start + "<parameter=".len()..];
+            let key_end = after.find('>')?;
+            let key = after[..key_end].trim().trim_matches('"').to_string();
+            let value_rest = &after[key_end + 1..];
+            let (raw, tail) = match value_rest.find("</parameter>") {
+                Some(end) => (&value_rest[..end], &value_rest[end + "</parameter>".len()..]),
+                None => (value_rest, ""),
+            };
+            let value = match serde_json::from_str::<Value>(raw.trim()) {
+                Ok(parsed) => parsed,
+                Err(_) => json!(raw.trim()),
+            };
+            parameters.insert(key, value);
+            body = tail;
+            if body.is_empty() {
+                break;
+            }
+        }
+        Some((name, Value::Object(parameters).to_string()))
+    }
+
+    fn call(&self, index: usize, name: &str, arguments: String) -> Result<Value> {
+        if !self.names.iter().any(|n| n == name) || arguments.len() > 256 * 1024 {
+            return Err(Error::http(502, "上游返回了未声明的工具或无效参数"));
+        }
+        Ok(json!({
+            "index": index,
+            "id": format!("call_{}_{index}", self.marker),
+            "type": "function",
+            "function": { "name": name, "arguments": arguments }
+        }))
+    }
+
+    fn finish_calls(&self, calls: Vec<Value>) -> Result<Option<Value>> {
+        if calls.is_empty() {
+            return Ok(None);
+        }
+        if !self.parallel && calls.len() > 1 {
+            return Err(Error::http(502, "上游未遵守禁止并行工具的选项"));
         }
         Ok(Some(json!({
             "role": "assistant",
             "content": Value::Null,
-            "tool_calls": normalized
+            "tool_calls": calls
         })))
     }
 
@@ -211,5 +291,35 @@ mod tests {
         let bridge = Bridge::build_inner(&body, Some("agent2api_tools_test")).unwrap().unwrap();
         let text = format!("{{\"{}\":[{{\"name\":\"nope\",\"arguments\":{{}}}}]}}", bridge.marker);
         assert!(bridge.parse_calls(&text).is_err());
+    }
+
+    #[test]
+    fn parses_qwen_tag_tool_calls() {
+        let body = json!({ "tools": rows(200) });
+        let bridge = Bridge::build_inner(&body, Some("agent2api_tools_test")).unwrap().unwrap();
+        let text = "<tool_call>\n<function=tool_7>\n<parameter=a>\nhi\n</parameter>\n</function>\n</tool_call>";
+        let message = bridge.parse_calls(text).unwrap().unwrap();
+        assert_eq!(message["tool_calls"][0]["function"]["name"], "tool_7");
+        assert_eq!(message["tool_calls"][0]["function"]["arguments"], "{\"a\":\"hi\"}");
+    }
+
+    #[test]
+    fn parses_nested_tag_arguments_as_json() {
+        let body = json!({ "tools": rows(200) });
+        let bridge = Bridge::build_inner(&body, Some("agent2api_tools_test")).unwrap().unwrap();
+        let text = "<tool_call>\n<function=tool_1>\n<parameter=todos>\n[{\"content\":\"x\",\"status\":\"pending\"}]\n</parameter>\n</function>\n</tool_call>";
+        let message = bridge.parse_calls(text).unwrap().unwrap();
+        assert_eq!(
+            message["tool_calls"][0]["function"]["arguments"],
+            "{\"todos\":[{\"content\":\"x\",\"status\":\"pending\"}]}"
+        );
+    }
+
+    #[test]
+    fn truncated_tag_call_is_an_error_not_text() {
+        let body = json!({ "tools": rows(200) });
+        let bridge = Bridge::build_inner(&body, Some("agent2api_tools_test")).unwrap().unwrap();
+        let text = "<tool_call>\n<function=tool_1>\n<parameter=todos>\n[{\"content\":\"x\"";
+        assert!(bridge.parse_calls(text).is_err());
     }
 }
