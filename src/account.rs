@@ -85,21 +85,37 @@ pub fn parse_input(raw: &str) -> Result<Value> {
 }
 
 /// 用 userinfo 在线校验并补全昵称 / 邮箱。
+///
+/// 粘贴进来的桌面端凭据文件经常是“access_token 已过期但 refresh_token 还有效”，
+/// 这时先自动续期一次再校验，避免用户看到的是一句「令牌无效或已过期」。
 pub fn validate(secret: &Value) -> Result<Value> {
     let access = access_of(secret);
     if access.is_empty() {
         return Err(Error::http(401, "千问国际版账号缺少 access_token，请重新授权")
             .with_code("qwenintl_token_expired"));
     }
-    let info = client::userinfo(&access).map_err(|mut error| {
-        if error.status == Some(401) || error.status == Some(403) {
-            error.status = Some(401);
-            error.code = Some("qwenintl_token_expired".to_string());
-            error.message = "千问国际版令牌无效或已过期，请重新授权".to_string();
+    let mut working = secret.clone();
+    let info = match client::userinfo(&access) {
+        Ok(info) => info,
+        Err(error) if matches!(error.status, Some(401) | Some(403)) && !refresh_of(secret).is_empty() => {
+            working = renew_once(secret)?;
+            client::userinfo(&access_of(&working)).map_err(|mut error| {
+                error.status = Some(401);
+                error.code = Some("qwenintl_token_expired".to_string());
+                error.message = "千问国际版令牌已过期且续期失败，请重新授权".to_string();
+                error
+            })?
         }
-        error
-    })?;
-    let mut out = secret.clone();
+        Err(mut error) => {
+            if error.status == Some(401) || error.status == Some(403) {
+                error.status = Some(401);
+                error.code = Some("qwenintl_token_expired".to_string());
+                error.message = "千问国际版令牌无效或已过期，请重新授权".to_string();
+            }
+            return Err(error);
+        }
+    };
+    let mut out = working;
     if let Some(sub) = info["sub"].as_str().filter(|s| !s.is_empty()) {
         out["userId"] = json!(sub);
     }
@@ -113,6 +129,29 @@ pub fn validate(secret: &Value) -> Result<Value> {
         out["memberType"] = json!(member);
     }
     Ok(out)
+}
+
+/// 用 secret 里的 refresh_token 续期一次，返回更新后的 secret（不落库）。
+fn renew_once(secret: &Value) -> Result<Value> {
+    let refresh = refresh_of(secret);
+    if refresh.is_empty() {
+        return Err(Error::http(401, "千问国际版账号缺少 refresh_token，请重新授权")
+            .with_code("qwenintl_token_expired"));
+    }
+    let payload = client::refresh_token(&client_id_of(secret), &refresh)?;
+    let access = payload["access_token"].as_str().unwrap_or("").to_string();
+    if access.is_empty() {
+        return Err(Error::http(401, "千问国际版续期未返回 access_token，请重新授权")
+            .with_code("qwenintl_token_expired"));
+    }
+    let mut next = secret.clone();
+    next["accessToken"] = json!(access.clone());
+    if let Some(new_refresh) = payload["refresh_token"].as_str().filter(|s| !s.is_empty()) {
+        next["refreshToken"] = json!(new_refresh);
+    }
+    next["expiresAt"] = json!(util::jwt_expiry_ms(&access)
+        .unwrap_or_else(|| sdk::now() + payload["expires_in"].as_i64().unwrap_or(900) * 1000));
+    Ok(next)
 }
 
 pub fn view(secret: &Value) -> Value {

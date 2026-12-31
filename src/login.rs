@@ -28,6 +28,29 @@ fn field(key: &str, label: &str, secret: bool, optional: bool) -> Field {
     }
 }
 
+/// 设备授权页实际路径是 `/authorize`（`/device` 已不在前端路由里，会落到
+/// catch-all 被重定向回首页）。官方 qwen-code 拼的是
+/// `/authorize?user_code=..&client=cli|desktop&entry=qwen_code&paywallScene=..`。
+fn authorize_url(raw: &str, client_id: &str) -> String {
+    let scene = if client_id == client::CLIENT_CLI { "cli" } else { "desktop" };
+    let base = match raw.split_once('?') {
+        Some((base, _)) => base,
+        None => raw,
+    };
+    // 兼容上游给出的 /device 链接：换成 /authorize。
+    let base = base.replace("/device", "/authorize");
+    let user_code = raw
+        .split_once("user_code=")
+        .map(|(_, rest)| rest.split('&').next().unwrap_or("").to_string())
+        .unwrap_or_default();
+    if user_code.is_empty() {
+        return format!("{base}?client={scene}");
+    }
+    format!(
+        "{base}?user_code={user_code}&client={scene}&entry=qwen_code&paywallScene={scene}"
+    )
+}
+
 fn interaction(value: &Value) -> Interaction {
     let step = value["step"].as_str().unwrap_or("").to_string();
     Interaction {
@@ -97,6 +120,9 @@ pub fn start(params: &Value) -> Result<Value> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| format!("{DEVICE_VERIFY}?user_code={user_code}", DEVICE_VERIFY = client::DEVICE_VERIFY_URL));
+    // chat.qwen.ai/device 页面要求同时带 client（desktop / cli），否则会直接跳回首页，
+    // 用户看到的是“打开链接什么也没发生”，设备码永远得不到批准。
+    let verify_url = authorize_url(&verify_url, client_id);
     let interval = device["interval"].as_i64().unwrap_or(5).clamp(2, 30);
     let expires_in = device["expires_in"].as_i64().unwrap_or(600);
     let value = json!({
@@ -218,5 +244,27 @@ pub fn poll(params: &Value) -> Result<Value> {
             let _ = state::finish(flow, &snapshot, next);
             Err(error)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authorize_url_uses_authorize_path_with_client() {
+        let url = authorize_url(
+            "https://chat.qwen.ai/device?user_code=ABCD-EFGH",
+            client::CLIENT_DESKTOP,
+        );
+        assert!(url.starts_with("https://chat.qwen.ai/authorize?"));
+        assert!(url.contains("user_code=ABCD-EFGH"));
+        assert!(url.contains("client=desktop"));
+        assert!(!url.contains("/device"));
+        let cli = authorize_url(
+            "https://chat.qwen.ai/device?user_code=ABCD-EFGH",
+            client::CLIENT_CLI,
+        );
+        assert!(cli.contains("client=cli"));
     }
 }
