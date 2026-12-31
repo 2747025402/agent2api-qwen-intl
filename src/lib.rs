@@ -22,6 +22,7 @@ mod image;
 mod login;
 mod login_state;
 mod models;
+mod usage;
 mod util;
 
 use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
@@ -39,7 +40,7 @@ fn metadata() -> Value {
             "stateful": false,
             "refresh": true,
             "model_refresh": true,
-            "usage": false,
+            "usage": true,
             "checkin": false,
             "claims": false,
             "web_login": true,
@@ -68,7 +69,7 @@ fn metadata() -> Value {
             }
         ],
         "account_features": {
-            "usage": false,
+            "usage": true,
             "claim": false,
             "credit_detail": false,
             "identifier": ["userId"],
@@ -123,15 +124,8 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "token.expiring" => Ok(json!(account::expiring(&params)?)),
         "models.list" => models::list(&params),
         "models.refresh" => models::refresh(&params),
-        "usage.query" => Ok(json!({
-            "available": null,
-            "unit": "",
-            "windows": [],
-            "credits": [],
-            "quotaSources": [],
-            "wallets": [],
-            "warnings": ["千问国际版不提供用量查询接口"]
-        })),
+        "usage.query" => usage::query(),
+        "quota.sources" => Ok(usage::sources(&params["report"])),
         "conversation" => {
             chat::forward(params)?;
             Ok(Value::Null)

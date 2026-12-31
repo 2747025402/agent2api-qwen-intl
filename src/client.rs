@@ -19,6 +19,7 @@ pub const API_ORIGIN: &str = "https://api.qwen.ai";
 #[allow(dead_code)]
 pub const AUTH_ORIGIN: &str = "https://auth.qwen.ai";
 pub const COMPAT_ORIGIN: &str = "https://api.qwen.ai/compatible-mode/v1";
+pub const USAGE_URL: &str = "https://api.qwen.ai/api/v1/usage";
 pub const DEVICE_CODE_URL: &str = "https://auth.qwen.ai/api/oauth/device/code";
 pub const TOKEN_URL: &str = "https://auth.qwen.ai/api/oauth/token";
 pub const USERINFO_URL: &str = "https://auth.qwen.ai/api/oauth/userinfo";
