@@ -12,6 +12,8 @@
   - 多模态图片输入（宽高需 ≥ 10 像素）
   - 百万上下文
 - **自动续期**：`POST https://auth.qwen.ai/api/oauth/token`（`grant_type=refresh_token`），提前 5 分钟续期并 CAS 回写账号。
+- **额度查询**：`GET https://api.qwen.ai/api/v1/usage`（与 Qwen 桌面端 / qwen-code 用量面板同源，桌面端设备令牌可用），
+  返回 `remainingPercent` / `resetAt` / `memberType`，面板显示「每周额度 剩余 56%」与重置时间。
 - **模型**：`qwen4-max`、`qwen3.8-max`、`qwen3.8-flash`，另有 `qwen-intl-*` 前缀别名。
 
 > 不走 `chat.qwen.ai/api/v2/chat/completions`：那条网页端接口会触发 aliyun WAF（`RGV587` / `FAIL_SYS_USER_VALIDATE`）挑战，纯 HTTP 无法稳定调用。
